@@ -12,7 +12,8 @@
 | Flask 排查页 + 载入 JSON 故障表 + 黑屏样例 | 服务端从 `data/black_screen.json` 载入；页面可再上传自己的 JSON；`GET /api/table/sample` 下载样例 |
 | 最多 8 故障 / 10 检查 | 载入时强校验数量上限、id 唯一、预期读数矩阵完整 |
 | 各故障在每项检查的预期读数、检查耗时、阶段、重启耗时 | 页面矩阵逐格列出；检查带 `重启前/重启后` 徽标与耗时；顶部/侧栏显示重启耗时 |
-| 录入实测读数 | 每行输入框 + 预期值 `datalist`，可自由输入；回车/失焦保存 |
+| 录入实测读数 | 每行输入框 + 预期值 `datalist`，可自由输入；回车/失焦保存；每项独立保存状态（保存中/已保存/失败可重试） |
+| 登记重启前先存全部读数 | 点「登记重启」会按本页每项**最后一次填写或清空**先并行保存所有重启前检查，全部成功后才 `POST /api/restart`；一项慢不挡其他项先存，较早发出却晚到的响应不会把读数改回去；连点只登记一次；某项失败则留在重启前、标红该项并保留输入，可行内重试或改完再次点击，已保存项继续生效 |
 | 最多登记一次重启 | `POST /api/restart` 第二次返回 `409 RESTART_LIMIT`，页面按钮随之消失 |
 | 推荐下一步，最坏剩余耗时最短 | `app/planner.py` 在 `(候选故障集合, 已做检查掩码, 是否已重启)` 状态上做极小极大 DP |
 | 后续检查随读数调整 | 每录入一条即重新计算；推荐卡还可展开“不同读数后的下一步”预案；测试按推荐策略对每种故障仿真 |
@@ -48,7 +49,7 @@ python3 wsgi.py                 # 或 gunicorn -w 1 --threads 8 -b 0.0.0.0:8000 
 
 ```bash
 python3 -m pip install pytest
-python3 -m pytest               # 32 passed
+python3 -m pytest               # 33 passed
 python3 scripts/smoke.py        # 需先在 8000 端口启动服务；22 项 HTTP 断言
 ```
 
@@ -130,14 +131,45 @@ python3 scripts/smoke.py        # 需先在 8000 端口启动服务；22 项 HTT
 - `POST /api/analyze`（别名 `/api/recommend`）：无状态分析，
   body `{"table": {...可选...}, "readings": {"C2": "..."}, "restarted": false}`
 
+## 登记重启的保存一致性（前端）
+
+旧实现在点击「登记重启」时立即 `POST /api/restart`，与失焦触发的读数
+保存并发；网络稍慢时重启可能先于保存到达服务端，导致刚填但尚未
+`touched` 的重启前检查被 `409 PRE_CHECK_MISSED` 锁住，且乱序返回的
+旧状态快照可能把输入框回滚。现前端（`static/app.js`）改为：
+
+1. 输入即写入 `drafts[cid]`，任何重渲染都以 draft 为准，失败/重渲染不丢字；
+2. 每个检查一个串行保存 actor：同项同时至多一个请求，在飞时又改值则
+   结束后按最新值补发一次；不同检查完全并行，一项慢不挡其他项先保存；
+3. 保存响应按“本检查键以自身响应为准 + 全局发出序号更新派生快照”合并，
+   较早发出却晚到的响应不能把读数/推荐回滚；
+4. 点击「登记重启」时按当前 DOM 定稿全部重启前输入，并行
+   `requestSave(..., {force:true})` 并 `Promise.all` 等待；全部成功才
+   `POST /api/restart`。`restartInFlight` 同步置位 + 按钮禁用，连点/
+   hero 与侧栏两个入口的重复调用合并为一次；
+5. 任一检查最终失败：不登记重启，`#row-<cid>` 标 `row-save-failed`、
+   输入框 `aria-invalid`、行内给出 `[data-save-error=<cid>]` 提示与
+   「重试保存」按钮；输入原样保留，已成功项显示“✓ 已保存”并在服务端
+   继续生效。改字会立即撤掉该项错误态并在失焦/回车时自动保存；不改字
+   再次点击「登记重启」也会强制重试失败项。
+
 ## 已知限制 / 未完成项（如实说明）
 
-- 本开发沙箱没有安装 Docker / Docker daemon，因此 **`docker compose up`
-  未能在本机实际跑过**；已用 PyYAML 校验 compose 文件、按镜像同样的
-  gunicorn 命令在宿主机完成 22 项真实 HTTP 冒烟。Dockerfile 为标准
-  `python:3.11-slim + gunicorn` 单 worker 配置。
+- 本开发沙箱没有安装 Docker CLI / Docker daemon，因此 **`docker compose
+  up --build` 未能在本机实际执行**；已用 PyYAML 校验
+  `docker-compose.yml`，并按 `Dockerfile` 的镜像启动命令在本机用
+  `gunicorn -w 1 --threads 8` 跑通同一服务，完成 `scripts/smoke.py`
+  22/22 项真实 HTTP 断言。Dockerfile/compose 本次未改动，仍沿用
+  Docker Compose 启动与只读挂载 `./data`。
+- 本次修复用真实 headless Chromium + Playwright 的 `page.route`
+  故障注入做了页面级自测：慢保存屏障、同项/跨项乱序响应不回滚、
+  一项慢时其他项先保存、持续失败后行内重试、失败后不改字再次点
+  「登记重启」重试、改字自动保存、连点/双入口只登记一次、✕ 清空与
+  手动删空、推荐卡 hero 按钮等，共 69 项浏览器断言全部通过；另
+  `pytest` 33/33、`node --check` 通过。这些 Playwright 脚本放在沙箱
+  临时目录（仓库本身没有 Node 工具链），未随仓库提交。
 - 案例状态保存在**进程内存**（单 worker 多线程），重启容器会丢失排查进度；
   面向单展厅/单人使用足够，多副本部署需换共享存储或改用无状态 `/api/analyze`。
-- 未做真实浏览器自动化/截图验证；已通过 `node --check` 与 HTTP 层测试，
-  前端为原生 JS。
+- 自测环境是精简 Linux 容器，缺少中文字体，自动截图里中文显示为方框；
+  不影响 DOM 文本断言与实际系统（现场浏览器有中文字体）。
 - 读数匹配为归一化精确匹配（含大小写/数字宽容），未实现模糊匹配与量纲换算。
